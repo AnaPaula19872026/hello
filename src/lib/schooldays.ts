@@ -3,8 +3,8 @@
  *
  * Escola não funciona sábado nem domingo — só conta segunda a sexta. Feriados
  * nacionais (recebidos como conjunto de datas "YYYY-MM-DD") também saem da conta.
- * Recessos/feriados municipais específicos não são detectáveis aqui; ficam de fora
- * dessa regra (o coordenador pode lançar falta/observação manualmente se precisar).
+ * Feriados estaduais/municipais e recessos vêm do calendário da escola
+ * (ver lib/schoolCalendar.ts → loadNonSchoolDays).
  */
 
 const pad = (n: number) => String(n).padStart(2, '0');
@@ -17,7 +17,7 @@ export function parseISO(iso: string): Date {
 }
 
 /** É dia útil de escola? (segunda a sexta e não-feriado) */
-export function isSchoolDay(iso: string, holidays?: Set<string>): boolean {
+export function isSchoolDay(iso: string, holidays?: { has(key: string): boolean }): boolean {
   const wd = parseISO(iso).getDay(); // 0=dom … 6=sáb
   if (wd === 0 || wd === 6) return false;
   if (holidays?.has(iso)) return false;
@@ -31,7 +31,7 @@ export function weekdayLetter(iso: string): string {
 }
 
 /** Todas as datas letivas (seg–sex, sem feriados) no intervalo [from, to] inclusivo. */
-export function schoolDaysBetween(from: string, to: string, holidays?: Set<string>): string[] {
+export function schoolDaysBetween(from: string, to: string, holidays?: { has(key: string): boolean }): string[] {
   const out: string[] = [];
   const start = parseISO(from);
   const end = parseISO(to);
@@ -55,4 +55,13 @@ export function groupByMonth(dates: string[]): { key: string; year: number; mont
     const [year, month] = key.split('-').map(Number);
     return { key, year, month, days };
   });
+}
+
+const WD_NAME = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
+
+/** Motivo de a data NÃO ser letiva ("Sábado", "Feriado: Natal"…) ou null se for dia letivo. */
+export function nonSchoolReason(iso: string, nonSchool?: ReadonlyMap<string, string>): string | null {
+  const wd = parseISO(iso).getDay();
+  if (wd === 0 || wd === 6) return WD_NAME[wd];
+  return nonSchool?.get(iso) ?? null;
 }

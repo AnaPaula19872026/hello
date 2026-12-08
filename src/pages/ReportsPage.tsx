@@ -1,19 +1,37 @@
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { endOfMonth, format, startOfMonth, subMonths } from 'date-fns';
-import { BarChart3, Check, Eye, FileDown, List, Printer, Rows3, Send } from 'lucide-react';
+import { BarChart3, CalendarOff, Check, Eye, FileDown, List, Printer, Rows3, Send, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useLocation } from 'react-router-dom';
 import { ReportView } from '../components/ReportView';
 import { ShareModal } from '../components/ShareModal';
 import { Button, Card, EmptyState, Field, Input, Modal, PageHeader, Segmented, Select, Loading} from '../components/ui';
 import { cn } from '../lib/cn';
-import { listNationalHolidays } from '../lib/holidays';
+import { successToast } from '../components/Feedback';
 import { downloadXlsx } from '../lib/importSheet';
-import { groupByMonth, schoolDaysBetween, weekdayLetter } from '../lib/schooldays';
-import { listClasses, listSchools, listStudentsByClass, reportAttendance, reportTerms, reportTermDetails } from '../lib/queries';
-import { CREDITO_OVERRIDE_KEY, MONTHS, SCHOOL_YEAR_MONTHS, SUBJECT, SUBJECT_SHORT, TERM_MONTHS, collapseCreditoColumns, creditoSumFrom, isCreditoActivity, type ReportPayload } from '../lib/types';
+import { useNonSchoolDays } from '../lib/schoolCalendar';
+import { groupByMonth, weekdayLetter } from '../lib/schooldays';
+import { attendanceTimeline, deleteAttendanceSession, listClasses, listSchools, listStudentsByClass, reportAttendance, reportTerms, reportTermDetails } from '../lib/queries';
+import {
+  CREDITO_OVERRIDE_KEY,
+  MONTHS,
+  SCHOOL_YEAR_MONTHS,
+  SUBJECT,
+  SUBJECT_SHORT,
+  TERM_MONTHS,
+  collapseCreditoColumns,
+  creditoSumFrom,
+  isCreditoActivity,
+  situacaoFinal,
+  termOfDate,
+  type AnnualMeta,
+  type AnnualRow,
+  type ReportPayload,
+} from '../lib/types';
 
-type Tipo = 'freq' | 'notas';
+type Tipo = 'freq' | 'notas' | 'anual';
+const MES_CURTO = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+const termRangeLabel = (t: number) => `${MES_CURTO[TERM_MONTHS[t][0]]}–${MES_CURTO[TERM_MONTHS[t][1]]}`;
 const today = new Date();
 const iso = (d: Date) => format(d, 'yyyy-MM-dd');
 const fmtBR = (s: string) => s.split('-').reverse().join('/');
@@ -48,6 +66,9 @@ export function ReportsPage() {
     absent: true,
     pct: true,
     absentDays: false,
+    // fechamento anual
+    termNotes: true,
+    termFreq: true,
   }));
 
   const location = useLocation();
@@ -68,10 +89,35 @@ export function ReportsPage() {
   const className = klass?.name ?? '';
   const school = schools.find((s) => s.id === klass?.school_id);
 
+  // Dias não letivos (feriados nacionais + calendário da escola: feriados locais e recessos).
+  const fromYear = Number(from.slice(0, 4));
+  const toYear = Number(to.slice(0, 4));
+  const nsYears = tipo === 'freq' ? Array.from({ length: Math.max(1, toYear - fromYear + 1) }, (_, i) => fromYear + i) : [year];
+  const nonSchoolQ = useNonSchoolDays(nsYears, !!classId && tipo !== 'notas');
+  const nsReady = !nonSchoolQ.isLoading;
+  const nsSig = nonSchoolQ.data?.size ?? -1;
+
+  // Início real das chamadas da turma (1ª aula registrada / 1º lançamento).
+  const timelineQ = useQuery({ queryKey: ['attendance-timeline', 'reports'], queryFn: attendanceTimeline, enabled: !!classId });
+  const classStart = classId ? timelineQ.data?.byClass[classId] : undefined;
+
   const freq = useQuery({
-    queryKey: ['rep-freq', classId, from, to],
-    queryFn: () => reportAttendance(classId, from, to),
-    enabled: tipo === 'freq' && !!classId,
+    queryKey: ['rep-freq', classId, from, to, nsSig],
+    queryFn: () => reportAttendance(classId, from, to, nonSchoolQ.data),
+    enabled: tipo === 'freq' && !!classId && nsReady,
+  });
+
+  // Fechamento anual: frequência do ano inteiro (até hoje) + notas dos 3 trimestres.
+  const yearEnd = `${year}-12-31` < iso(today) ? `${year}-12-31` : iso(today);
+  const annualFreq = useQuery({
+    queryKey: ['rep-anual-freq', classId, year, yearEnd, nsSig],
+    queryFn: () => reportAttendance(classId, `${year}-01-01`, yearEnd, nonSchoolQ.data),
+    enabled: tipo === 'anual' && !!classId && nsReady,
+  });
+  const annualNotas = useQuery({
+    queryKey: ['rep-notas', classId, year],
+    queryFn: () => reportTerms(classId, year),
+    enabled: tipo === 'anual' && !!classId,
   });
   const notas = useQuery({
     queryKey: ['rep-notas', classId, year],
@@ -102,7 +148,9 @@ export function ReportsPage() {
   const fieldKeys =
     tipo === 'freq'
       ? ['present', 'absent', 'pct', 'absentDays', 'situation']
-      : notaTerm === 0
+      : tipo === 'anual'
+        ? ['termNotes', 'termFreq', 'situation']
+        : notaTerm === 0
         ? ['term1', 'term2', 'term3', 'final', 'situation']
         : ['situation'];
   const showActivities = tipo === 'notas' && notaTerm >= 1 && !!termDetails.data;
@@ -123,24 +171,69 @@ export function ReportsPage() {
     if (showActivities) setSelectedActivities([]);
   };
 
-  // Feriados nacionais dos anos do período — para tirar do mapa de chamada (dias letivos).
-  const fromYear = Number(from.slice(0, 4));
-  const toYear = Number(to.slice(0, 4));
-  const holidaysQ = useQuery({
-    queryKey: ['national-holidays', fromYear, toYear],
-    queryFn: async () => {
-      const years = Array.from({ length: toYear - fromYear + 1 }, (_, i) => fromYear + i);
-      const lists = await Promise.all(years.map((y) => listNationalHolidays(y)));
-      return new Set(lists.flat().map((h) => h.date));
-    },
-    enabled: tipo === 'freq' && freqLayout === 'grid' && !!classId,
-  });
+  // Colunas do mapa de chamada: SÓ as aulas com chamada registrada em dia letivo.
+  // (Antes eram todos os dias úteis, e dia sem chamada aparecia como "P" — errado.)
+  const gridDates = useMemo(() => (freqLayout === 'grid' ? freq.data?.dates ?? [] : []), [freqLayout, freq.data]);
 
-  // Colunas do mapa de chamada: todos os dias letivos (seg–sex, sem feriados) do período.
-  const gridDates = useMemo(
-    () => (freqLayout === 'grid' ? schoolDaysBetween(from, to, holidaysQ.data) : []),
-    [freqLayout, from, to, holidaysQ.data],
-  );
+  // Linhas do fechamento anual.
+  const annual = useMemo((): { rows: AnnualRow[]; meta: AnnualMeta } | null => {
+    if (tipo !== 'anual' || !annualFreq.data || !annualNotas.data) return null;
+    const dates = annualFreq.data.dates ?? [];
+    const aulasPorTri = [1, 2, 3].map((t) => dates.filter((d) => termOfDate(d) === t).length);
+    const notasById = new Map(annualNotas.data.map((n) => [n.student_id, n]));
+    const src = studentId === 'all' ? annualFreq.data.rows : annualFreq.data.rows.filter((r) => r.student_id === studentId);
+    const rows: AnnualRow[] = src.map((r) => {
+      const n = notasById.get(r.student_id);
+      const freqT = [1, 2, 3].map((t) => {
+        let pres = 0;
+        let falt = 0;
+        for (const [d, ok] of Object.entries(r.days ?? {})) {
+          if (termOfDate(d) !== t) continue;
+          if (ok) pres++;
+          else falt++;
+        }
+        const aulas = pres + falt;
+        return { aulas, faltas: falt, pct: aulas ? Math.round((pres / aulas) * 1000) / 10 : null };
+      });
+      const pct = r.total ? r.pct : null;
+      const final = n?.final ?? null;
+      return {
+        name: r.name,
+        notas: n?.terms.slice(0, 3) ?? [null, null, null],
+        final,
+        freq: freqT,
+        aulas: r.total,
+        faltas: r.absent,
+        pct,
+        situacao: situacaoFinal(final, pct, minPct),
+      };
+    });
+    return {
+      rows,
+      meta: {
+        year,
+        firstDate: classStart?.firstDate ?? dates[0] ?? null,
+        firstLaunch: classStart?.firstLaunch ?? null,
+        lastDate: dates[dates.length - 1] ?? null,
+        aulasPorTri,
+        aulasTotal: dates.length,
+        termRanges: [1, 2, 3].map(termRangeLabel),
+      },
+    };
+  }, [tipo, annualFreq.data, annualNotas.data, studentId, year, classStart, minPct]);
+
+  // Chamadas feitas em dia não letivo: podem ir para a lixeira daqui mesmo.
+  const qc = useQueryClient();
+  const ignored = (tipo === 'anual' ? annualFreq.data?.ignored : tipo === 'freq' ? freq.data?.ignored : undefined) ?? [];
+  const trashSession = useMutation({
+    mutationFn: deleteAttendanceSession,
+    onSuccess: () => {
+      ['rep-freq', 'rep-anual-freq', 'recent-sessions', 'attendance-timeline', 'attendance-alerts', 'session'].forEach((k) =>
+        qc.invalidateQueries({ queryKey: [k] }),
+      );
+      successToast('Chamada enviada para a lixeira');
+    },
+  });
 
   function preset(p: 'mes' | 'mesPassado' | 'ano' | 'tri1' | 'tri2' | 'tri3') {
     setActivePreset(p);
@@ -184,6 +277,23 @@ export function ReportsPage() {
       ? { name: school.name, logo_url: school.logo_url, address: school.address, city: school.city, phone: school.phone }
       : null;
     const generatedAt = format(today, 'dd/MM/yyyy');
+    if (tipo === 'anual') {
+      return {
+        kind: 'anual',
+        school: reportSchool,
+        className,
+        title: `Fechamento anual — Notas e Frequência`,
+        period: `Ano letivo ${year}`,
+        generatedAt,
+        subject: SUBJECT,
+        minPct,
+        startDate: classStart?.firstDate ?? null,
+        ignoredDates: annualFreq.data?.ignored ?? [],
+        annualRows: annual?.rows ?? [],
+        annualMeta: annual?.meta,
+        show: showFields,
+      };
+    }
     if (tipo === 'freq') {
       return {
         kind: 'freq',
@@ -194,6 +304,8 @@ export function ReportsPage() {
         generatedAt,
         minPct,
         sessions: freq.data?.sessions ?? 0,
+        startDate: classStart?.firstDate ?? null,
+        ignoredDates: freq.data?.ignored ?? [],
         examDates: freq.data?.examDates ?? [],
         dates: freq.data?.dates ?? [],
         gridDates,
@@ -240,12 +352,13 @@ export function ReportsPage() {
       notasTerm: notaTerm,
       show: showFields,
     };
-  }, [classId, tipo, school, className, from, to, minPct, freq.data, freqRows, gridDates, freqLayout, year, notasRows, notaTerm, showFields, termDetails.data, selectedActivities]);
+  }, [classId, tipo, school, className, from, to, minPct, freq.data, freqRows, gridDates, freqLayout, year, notasRows, notaTerm, showFields, termDetails.data, selectedActivities, classStart, annual, annualFreq.data]);
 
   // Nome automático (curto): Atividade - Turma - Trimestre. Ex.: "TESTE - 6º ANO - 2º tri"
   const safeFileName = (s: string) => s.replace(/[\/\\:*?"<>|]+/g, '-').replace(/\s+/g, ' ').trim();
   function reportBaseName(): string {
     const turmaShort = className.split(/\s*[-–]\s*/)[0].trim();
+    if (tipo === 'anual') return safeFileName(`Fechamento ${year} - ${SUBJECT_SHORT} - ${turmaShort}`);
     if (tipo === 'freq') {
       const kind = freqLayout === 'grid' ? 'Chamada' : 'Frequência';
       return safeFileName(`${kind} - ${turmaShort} - ${fmtBR(from)} a ${fmtBR(to)}`);
@@ -270,24 +383,62 @@ export function ReportsPage() {
 
   function exportExcel() {
     const titulo = [school?.name ?? 'Escola'];
+    const inicio = classStart?.firstDate ? [`Chamadas registradas desde ${fmtBR(classStart.firstDate)}`] : [];
+    if (tipo === 'anual' && annual) {
+      const { rows, meta } = annual;
+      const sn = showFields.termNotes ?? true;
+      const sf = showFields.termFreq ?? true;
+      const ss = showFields.situation ?? true;
+      const head = ['Nº', 'Aluno'];
+      [1, 2, 3].forEach((t) => {
+        if (sn) head.push(`${t}º tri - Nota`);
+        if (sf) head.push(`${t}º tri - Faltas`);
+      });
+      head.push('Média anual', 'Aulas', 'Faltas', 'Frequência %', ...(ss ? ['Situação'] : []));
+      const aoa: (string | number | null)[][] = [
+        titulo,
+        [`Fechamento anual ${year} — ${SUBJECT} — Turma ${className}`],
+        [`Início das chamadas: ${meta.firstDate ? fmtBR(meta.firstDate) : '—'} · Última aula: ${meta.lastDate ? fmtBR(meta.lastDate) : '—'} · Aulas registradas: ${meta.aulasTotal} (${meta.aulasPorTri.map((n, i) => `${i + 1}º tri: ${n}`).join(', ')})`],
+        [],
+        head,
+        ...rows.map((r, i) => {
+          const line: (string | number | null)[] = [i + 1, r.name];
+          [0, 1, 2].forEach((t) => {
+            if (sn) line.push(r.notas[t]);
+            if (sf) line.push(r.freq[t]?.aulas ? r.freq[t].faltas : null);
+          });
+          line.push(r.final, r.aulas, r.faltas, r.pct, ...(ss ? [r.situacao] : []));
+          return line;
+        }),
+        [],
+        [`Critérios: aprovação com média anual ≥ 6,0 e frequência ≥ ${minPct}% (LDB 9.394/96, art. 24, VI). Frequência = presenças ÷ aulas registradas em dias letivos.`],
+      ];
+      if (annualFreq.data?.ignored?.length) {
+        aoa.push([`Chamadas desconsideradas (dia não letivo): ${annualFreq.data.ignored.map((d) => `${fmtBR(d.date)} ${d.reason}`).join('; ')}`]);
+      }
+      downloadXlsx(`${reportBaseName()}.xlsx`, aoa, `Fechamento ${year}`);
+      return;
+    }
     if (tipo === 'freq' && freqLayout === 'grid' && gridDates.length) {
-      // Mapa de chamada: matriz aluno × dia letivo (P/F), um bloco por mês.
-      const aoa: (string | number | null)[][] = [titulo, [`Mapa de chamada — Turma ${className} — ${fmtBR(from)} a ${fmtBR(to)}`], []];
+      // Mapa de chamada: matriz aluno × aula registrada (P/F), um bloco por mês.
+      const aoa: (string | number | null)[][] = [titulo, [`Mapa de chamada — Turma ${className} — ${fmtBR(from)} a ${fmtBR(to)}`], inicio, []];
       const incSit = !!showFields.situation;
       for (const m of groupByMonth(gridDates)) {
-        aoa.push([`${MONTHS[m.month - 1]} / ${m.year}`]);
+        aoa.push([`${MONTHS[m.month - 1]} / ${m.year} — ${m.days.length} aula(s)`]);
         aoa.push(['', ...m.days.map((d) => weekdayLetter(d))]);
         aoa.push(['Aluno', ...m.days.map((d) => Number(d.slice(8, 10))), 'Pres.', 'Faltas', '%', ...(incSit ? ['Situação'] : [])]);
         for (const r of freqRows) {
           let faltas = 0;
+          let present = 0;
           const cells = m.days.map((d) => {
-            const absent = r.days?.[d] === false;
-            if (absent) faltas++;
-            return absent ? 'F' : 'P';
+            const st = r.days?.[d];
+            if (st === false) faltas++;
+            if (st === true) present++;
+            return st === false ? 'F' : st === true ? 'P' : '·';
           });
-          const present = m.days.length - faltas;
-          const pct = m.days.length ? Math.round((present / m.days.length) * 1000) / 10 : 0;
-          aoa.push([r.name, ...cells, present, faltas, pct, ...(incSit ? [pct < minPct ? 'Reprovado' : 'Aprovado'] : [])]);
+          const tot = present + faltas;
+          const pct = tot ? Math.round((present / tot) * 1000) / 10 : null;
+          aoa.push([r.name, ...cells, present, faltas, pct, ...(incSit ? [pct == null ? '—' : pct < minPct ? 'Atenção' : 'Regular'] : [])]);
         }
         aoa.push([]);
       }
@@ -296,6 +447,7 @@ export function ReportsPage() {
       const aoa: (string | number | null)[][] = [
         titulo,
         [`Frequência — Turma ${className} — ${fmtBR(from)} a ${fmtBR(to)}`],
+        inicio,
         [],
         ['Aluno', 'Presenças', 'Faltas', 'Total', '% Presença', 'Dias de falta'],
         ...freqRows.map((r) => [r.name, r.present, r.absent, r.total, r.pct, r.absentDates.map(fmtBR).join(', ')]),
@@ -332,7 +484,12 @@ export function ReportsPage() {
   }
 
   const years = [today.getFullYear() - 1, today.getFullYear(), today.getFullYear() + 1];
-  const loading = tipo === 'freq' ? freq.isLoading : notas.isLoading;
+  const loading =
+    tipo === 'freq'
+      ? freq.isLoading || nonSchoolQ.isLoading
+      : tipo === 'anual'
+        ? annualFreq.isLoading || annualNotas.isLoading || nonSchoolQ.isLoading
+        : notas.isLoading;
 
   return (
     <div>
@@ -351,6 +508,7 @@ export function ReportsPage() {
             options={[
               { value: 'freq', label: 'Frequência' },
               { value: 'notas', label: 'Notas' },
+              { value: 'anual', label: 'Fechamento anual' },
             ]}
           />
 
@@ -391,6 +549,22 @@ export function ReportsPage() {
               </Field>
             )}
           </div>
+
+          {tipo === 'anual' ? (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <p className="text-xs font-semibold text-muted-foreground">
+                Notas dos 3 trimestres + frequência do ano ({termRangeLabel(1)} · {termRangeLabel(2)} · {termRangeLabel(3)}) e situação final por aluno.
+              </p>
+              <div className="ml-auto flex items-center gap-2">
+                <span className="text-xs font-bold text-muted-foreground">Frequência mínima</span>
+                <Select value={minPct} onChange={(e) => setMinPct(Number(e.target.value))} className="w-24 py-1.5">
+                  {[60, 70, 75, 80, 90].map((p) => (
+                    <option key={p} value={p}>{p}%</option>
+                  ))}
+                </Select>
+              </div>
+            </div>
+          ) : null}
 
           {tipo === 'freq' ? (
             <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -474,7 +648,13 @@ export function ReportsPage() {
 
             <div>
               <div className="flex flex-wrap gap-2">
-                {tipo === 'notas' ? (
+                {tipo === 'anual' ? (
+                  <>
+                    <Chip on={showFields.termNotes ?? true} onClick={() => toggleField('termNotes')}>Notas por trimestre</Chip>
+                    <Chip on={showFields.termFreq ?? true} onClick={() => toggleField('termFreq')}>Faltas por trimestre</Chip>
+                    <Chip on={!!showFields.situation} onClick={() => toggleField('situation')}>Situação final</Chip>
+                  </>
+                ) : tipo === 'notas' ? (
                   <>
                     {notaTerm === 0 ? (
                       <>
@@ -538,6 +718,35 @@ export function ReportsPage() {
           </div>
         ) : null}
       </div>
+
+      {/* Chamadas em dia não letivo: não contam; a professora pode mandá-las para a lixeira. */}
+      {classId && ignored.length ? (
+        <div className="no-print mb-5 rounded-2xl border border-slate-300 bg-slate-50 p-4">
+          <p className="mb-1 flex items-center gap-2 text-sm font-black text-slate-800">
+            <CalendarOff size={16} /> {ignored.length} chamada(s) em dia não letivo — desconsideradas
+          </p>
+          <p className="mb-3 text-xs font-semibold text-slate-500">
+            Sábado, domingo, feriado ou recesso não têm aula. Essas chamadas não entram na frequência. Se foram lançadas por engano, envie para a lixeira.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {ignored.map((d) => (
+              <span key={d.date} className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-bold text-slate-700">
+                {fmtBR(d.date)} · {d.reason}
+                {d.id ? (
+                  <button
+                    onClick={() => confirm(`Enviar a chamada de ${fmtBR(d.date)} para a lixeira?`) && trashSession.mutate(d.id!)}
+                    disabled={trashSession.isPending}
+                    className="grid h-6 w-6 place-items-center rounded-md bg-rose-50 text-rose-600 hover:bg-rose-100"
+                    aria-label="Enviar para a lixeira"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                ) : null}
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       {/* Relatório */}
       {!classId ? (

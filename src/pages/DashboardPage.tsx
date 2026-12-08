@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { format, parseISO } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
-import { Award, BarChart3, Bell, CalendarDays, ChevronDown, ClipboardCheck, GraduationCap, Megaphone, RotateCcw, TriangleAlert, Trash2, Users } from 'lucide-react';
+import { Award, BarChart3, Bell, CalendarDays, CalendarOff, ChevronDown, ClipboardCheck, GraduationCap, History, Megaphone, RotateCcw, TriangleAlert, Trash2, Users } from 'lucide-react';
 import { lazy, Suspense, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../auth/AuthProvider';
@@ -9,7 +9,10 @@ import { Button, Card, Loading, Modal, PageHeader, SectionTitle, StatCard } from
 import { successToast } from '../components/Feedback';
 import { cn } from '../lib/cn';
 import { can } from '../lib/permissions';
+import { useNonSchoolDays } from '../lib/schoolCalendar';
+import { nonSchoolReason } from '../lib/schooldays';
 import {
+  attendanceTimeline,
   dashboardCounts,
   deleteAttendanceSession,
   listAttendanceAlerts,
@@ -41,7 +44,15 @@ export function DashboardPage() {
   const { data: unread = 0 } = useQuery({ queryKey: ['notices-unread', uid], queryFn: () => unreadNoticeCount(uid!), enabled: !!uid });
   const { data: notices = [] } = useQuery({ queryKey: ['notices-received', uid], queryFn: () => listReceivedNotices(uid!), enabled: !!uid });
   const showAlerts = can(role, 'chamadas') || can(role, 'relatorios');
-  const { data: alerts = [] } = useQuery({ queryKey: ['attendance-alerts'], queryFn: () => listAttendanceAlerts(), enabled: showAlerts });
+  const year = new Date().getFullYear();
+  const nonSchoolQ = useNonSchoolDays([year, year - 1], showAlerts);
+  const { data: alerts = [] } = useQuery({
+    queryKey: ['attendance-alerts', year, nonSchoolQ.data?.size ?? -1],
+    queryFn: () => listAttendanceAlerts(75, year, 4, nonSchoolQ.data),
+    enabled: showAlerts && !nonSchoolQ.isLoading,
+  });
+  const { data: timeline } = useQuery({ queryKey: ['attendance-timeline'], queryFn: attendanceTimeline, enabled: showAlerts });
+  const fmtBR = (iso: string) => iso.slice(0, 10).split('-').reverse().join('/');
 
   const [open, setOpen] = useState<string | null>(null);
   const [trashOpen, setTrashOpen] = useState(false);
@@ -51,6 +62,8 @@ export function DashboardPage() {
     mutationFn: deleteAttendanceSession,
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['recent-sessions'] });
+      qc.invalidateQueries({ queryKey: ['attendance-timeline'] });
+      qc.invalidateQueries({ queryKey: ['attendance-alerts'] });
       successToast('Chamada excluída com sucesso');
     },
   });
@@ -114,6 +127,25 @@ export function DashboardPage() {
         <StatCard to="/avisos" icon={<Bell size={18} />} value={unread} label="Avisos não lidos" highlight={unread > 0} />
         <StatCard to="/calendario" icon={<CalendarDays size={18} />} value={upcoming.length} label="Próximos eventos" />
       </div>
+
+      {/* Desde quando as chamadas são feitas no sistema */}
+      {showAlerts && timeline?.overall.firstDate ? (
+        <div className="mb-6 flex items-start gap-3 rounded-2xl border border-border bg-card p-4 shadow-soft">
+          <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-emerald-50 text-emerald-700">
+            <History size={18} />
+          </span>
+          <div className="min-w-0 text-sm">
+            <p className="font-black text-foreground">
+              Chamadas no hello desde {fmtBR(timeline.overall.firstDate)}
+              {timeline.overall.lastDate ? <> · última em {fmtBR(timeline.overall.lastDate)}</> : null}
+            </p>
+            <p className="text-xs font-bold text-muted-foreground">
+              {timeline.overall.count} chamada(s) registrada(s)
+              {timeline.overall.firstLaunch ? <> · primeiro lançamento no sistema em {format(new Date(timeline.overall.firstLaunch), 'dd/MM/yyyy')}</> : null}
+            </p>
+          </div>
+        </div>
+      ) : null}
 
       {/* Atenção: frequência baixa */}
       {showAlerts && alerts.length > 0 ? (
@@ -250,10 +282,17 @@ export function DashboardPage() {
 
                 {isOpen ? (
                   <div className="divide-y divide-border border-t border-border">
-                    {sessions.map((s) => (
+                    {sessions.map((s) => {
+                      const off = nonSchoolReason(s.session_date, nonSchoolQ.data);
+                      return (
                       <div key={s.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
                         <p className="min-w-0 flex-1 text-sm font-bold text-foreground">
                           {format(parseISO(s.session_date), "EEE, d 'de' MMM", { locale: ptBR })}
+                          {off ? (
+                            <span className="ml-2 inline-flex items-center gap-1 rounded-full bg-slate-200 px-2 py-0.5 text-[11px] font-black text-slate-700" title="Não conta nos relatórios">
+                              <CalendarOff size={12} /> não letivo · {off}
+                            </span>
+                          ) : null}
                         </p>
                         <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-700">{s.present} pres.</span>
                         <span className="rounded-full bg-rose-50 px-2.5 py-1 text-xs font-bold text-rose-700">{s.absent} falt.</span>
@@ -265,7 +304,8 @@ export function DashboardPage() {
                           <Trash2 size={15} />
                         </button>
                       </div>
-                    ))}
+                      );
+                    })}
                     <Link
                       to="/relatorios"
                       state={{ classId }}
@@ -294,6 +334,8 @@ function TrashModal({ classNameOf, onClose }: { classNameOf: (id: string) => str
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ['deleted-sessions'] });
     qc.invalidateQueries({ queryKey: ['recent-sessions'] });
+    qc.invalidateQueries({ queryKey: ['attendance-timeline'] });
+    qc.invalidateQueries({ queryKey: ['attendance-alerts'] });
   };
   const restore = useMutation({ mutationFn: restoreAttendanceSession, onSuccess: () => { refresh(); successToast('Chamada restaurada'); } });
   const purge = useMutation({ mutationFn: purgeAttendanceSession, onSuccess: () => { refresh(); successToast('Chamada excluída definitivamente'); } });

@@ -1,15 +1,38 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { format } from 'date-fns';
-import { Check, CheckCheck, ClipboardCheck, Layers, Lock, Pencil, Save, Users, X } from 'lucide-react';
+import { CalendarOff, Check, CheckCheck, ClipboardCheck, History, Layers, Lock, Pencil, Save, Users, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../auth/AuthProvider';
 import { Card, EmptyState, PageHeader, SearchInput, Segmented, Select, Loading} from '../components/ui';
 import { successToast } from '../components/Feedback';
 import { cn } from '../lib/cn';
-import { getRecords, getSession, listClasses, listStudentsByClass, saveAttendance } from '../lib/queries';
+import { attendanceTimeline, getRecords, getSession, listClasses, listStudentsByClass, saveAttendance } from '../lib/queries';
+import { useNonSchoolDays } from '../lib/schoolCalendar';
+import { nonSchoolReason } from '../lib/schooldays';
 import { useOnlineStatus } from '../lib/useOnlineStatus';
 import { usePersistentState } from '../lib/usePersistentState';
 import type { AttendanceStatus, ClassRoom } from '../lib/types';
+
+const fmtBR = (iso: string) => iso.slice(0, 10).split('-').reverse().join('/');
+
+/** Motivo de a data não ter aula (sáb/dom/feriado/recesso) — ou null se for dia letivo. */
+function useNonSchool(date: string) {
+  const { data } = useNonSchoolDays([Number(date.slice(0, 4))]);
+  return nonSchoolReason(date, data);
+}
+
+/** Aviso de dia não letivo: não há aula, então não há chamada. */
+function NonSchoolBanner({ reason, hasSaved }: { reason: string; hasSaved: boolean }) {
+  return (
+    <div className="mb-3 flex items-start gap-2 rounded-xl border border-slate-300 bg-slate-100 px-4 py-3 text-sm font-bold text-slate-700">
+      <CalendarOff size={18} className="mt-0.5 shrink-0" />
+      <span>
+        Dia não letivo — {reason}. Não há aula, por isso a chamada não pode ser registrada.
+        {hasSaved ? ' Existe uma chamada salva nesta data: ela NÃO entra nos relatórios. Exclua-a em Início → chamadas recentes.' : ''}
+      </span>
+    </div>
+  );
+}
 
 export function AttendancePage() {
   const qc = useQueryClient();
@@ -27,6 +50,9 @@ export function AttendancePage() {
   const [saved, setSaved] = useState(false);
   const [editingAttendance, setEditingAttendance] = useState(false);
   const online = useOnlineStatus();
+  const nonSchool = useNonSchool(date);
+  const { data: timeline } = useQuery({ queryKey: ['attendance-timeline', activeOrgId], queryFn: attendanceTimeline, enabled: orgReady });
+  const classStart = classId ? timeline?.byClass[classId] : undefined;
 
   useEffect(() => {
     if (!orgReady) return;
@@ -107,11 +133,16 @@ export function AttendancePage() {
       setEditingAttendance(false);
       qc.invalidateQueries({ queryKey: ['session', activeOrgId, classId, date] });
       qc.invalidateQueries({ queryKey: ['recent-sessions'] });
+      qc.invalidateQueries({ queryKey: ['attendance-timeline'] });
       successToast('Chamada salva com sucesso');
     },
   });
 
   function handleSave() {
+    if (nonSchool) {
+      alert(`Dia não letivo (${nonSchool}). Não é possível registrar chamada nesta data.`);
+      return;
+    }
     if (!online) {
       alert('Sem conexão com a internet. Conecte-se para salvar a chamada — assim nada se perde.');
       return;
@@ -120,7 +151,7 @@ export function AttendancePage() {
   }
 
   function toggle(id: string) {
-    if (!editingAttendance) return;
+    if (!editingAttendance || nonSchool) return;
     setRecords((prev) => ({ ...prev, [id]: prev[id] === 'absent' ? 'present' : 'absent' }));
     setSaved(false);
   }
@@ -175,6 +206,14 @@ export function AttendancePage() {
         />
       </div>
 
+      {classStart?.firstDate ? (
+        <p className="-mt-2 mb-3 flex items-center gap-1.5 text-xs font-bold text-muted-foreground">
+          <History size={14} /> Chamadas desta turma desde {fmtBR(classStart.firstDate)} · {classStart.count} registrada(s)
+        </p>
+      ) : null}
+
+      {nonSchool ? <NonSchoolBanner reason={nonSchool} hasSaved={hasSavedAttendance} /> : null}
+
       {existing?.session?.exam_mode ? (
         <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm font-black text-amber-800">
           <Layers size={16} /> Chamada feita em MODO PROVA — turmas misturadas nesta sala.
@@ -209,7 +248,7 @@ export function AttendancePage() {
         <SearchInput value={q} onChange={setQ} placeholder="Buscar aluno…" className="flex-1" />
         <button
           onClick={allPresent}
-          disabled={!editingAttendance}
+          disabled={!editingAttendance || !!nonSchool}
           className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-emerald-50 px-4 text-sm font-bold text-emerald-700 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:bg-muted disabled:text-muted-foreground"
         >
           <CheckCheck size={18} /> Todos presentes
@@ -232,7 +271,7 @@ export function AttendancePage() {
               <button
                 key={s.id}
                 onClick={() => toggle(s.id)}
-                disabled={!editingAttendance}
+                disabled={!editingAttendance || !!nonSchool}
                 className={cn(
                   'flex w-full items-center gap-3 rounded-2xl border p-3 text-left shadow-sm transition active:scale-[.99] disabled:cursor-not-allowed disabled:opacity-80 disabled:active:scale-100',
                   absent ? 'border-red-200 bg-red-50' : 'border-border bg-card hover:border-emerald-200',
@@ -273,7 +312,11 @@ export function AttendancePage() {
               </p>
               <p className="truncate text-xs text-muted-foreground">{counts.absent} falta(s) • {students.length} alunos</p>
             </div>
-            {editingAttendance ? (
+            {nonSchool ? (
+              <p className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-muted px-4 text-sm font-black text-muted-foreground sm:flex-none sm:px-8">
+                <CalendarOff size={18} /> Dia não letivo
+              </p>
+            ) : editingAttendance ? (
               <>
                 {hasSavedAttendance ? (
                   <button
@@ -351,6 +394,7 @@ function ExamRoll({
   const [date, setDate] = useState(today); // Modo prova: também sempre começa em hoje.
   const [q, setQ] = useState('');
   const [records, setRecords] = useState<Record<string, AttendanceStatus>>({});
+  const nonSchool = useNonSchool(date);
 
   // Só turmas que fazem prova entram no Modo prova.
   const examClasses = useMemo(() => classes.filter((c) => c.does_exams !== false), [classes]);
@@ -399,6 +443,7 @@ function ExamRoll({
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['session'] });
       qc.invalidateQueries({ queryKey: ['recent-sessions'] });
+      qc.invalidateQueries({ queryKey: ['attendance-timeline'] });
       successToast('Chamada da prova salva — faltas gravadas em cada turma');
     },
   });
@@ -454,6 +499,8 @@ function ExamRoll({
           />
         </div>
       </Card>
+
+      {nonSchool ? <NonSchoolBanner reason={nonSchool} hasSaved={false} /> : null}
 
       {selIds.length === 0 ? (
         <EmptyState icon={<Layers size={26} />} title="Selecione as turmas" hint="Marque as turmas que estão fazendo prova nesta sala para montar a lista única." />
@@ -525,10 +572,10 @@ function ExamRoll({
             </div>
             <button
               onClick={() => save.mutate()}
-              disabled={save.isPending}
+              disabled={save.isPending || !!nonSchool}
               className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 text-base font-black text-white transition hover:bg-emerald-700 disabled:opacity-60 sm:flex-none sm:px-8"
             >
-              <Save size={20} /> {save.isPending ? 'Salvando…' : 'Salvar chamada'}
+              <Save size={20} /> {nonSchool ? 'Dia não letivo' : save.isPending ? 'Salvando…' : 'Salvar chamada'}
             </button>
           </div>
           {save.isError ? <p className="mx-auto mt-2 max-w-5xl px-1 text-sm font-semibold text-red-600">{(save.error as Error).message}</p> : null}

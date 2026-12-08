@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { cn } from '../lib/cn';
 import { fmtNumber } from '../lib/format';
 import { groupByMonth, weekdayLetter } from '../lib/schooldays';
-import { MONTHS, type ReportPayload } from '../lib/types';
+import { FREQ_MINIMA, MONTHS, type AnnualRow, type ReportPayload } from '../lib/types';
 
 const WEEKDAYS = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'];
 
@@ -46,6 +46,7 @@ function fmtDM(iso: string) {
   const wd = WEEKDAYS[new Date(y, m - 1, d).getDay()];
   return `${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')} (${wd})`;
 }
+const fmtBR = (iso: string) => iso.slice(0, 10).split('-').reverse().join('/');
 function situacao(media: number | null) {
   if (media == null) return '—';
   return media >= 6 ? 'Aprovado' : 'Recuperação';
@@ -80,6 +81,9 @@ export function ReportView({ payload, compact = false }: { payload: ReportPayloa
             <h2 className="mt-2 text-xl font-black leading-tight text-slate-900">{payload.title}</h2>
             {payload.subject ? <p className="text-sm font-black text-slate-700">Disciplina: {payload.subject}</p> : null}
             <p className="text-sm font-medium text-slate-500">Turma {payload.className} • {payload.period}</p>
+            {payload.startDate ? (
+              <p className="text-xs font-bold text-slate-500">Chamadas registradas desde {fmtBR(payload.startDate)}</p>
+            ) : null}
           </div>
           <div className="ml-auto hidden shrink-0 text-right sm:block">
             <p className="text-[10px] font-black uppercase tracking-wide text-slate-400">Emitido em</p>
@@ -94,9 +98,21 @@ export function ReportView({ payload, compact = false }: { payload: ReportPayloa
         </div>
       ) : null}
 
+      {payload.ignoredDates?.length ? (
+        <div className="mb-4 rounded-xl border border-slate-300 bg-slate-50 p-3 text-xs font-bold text-slate-600 print:bg-transparent">
+          Desconsideradas (dia não letivo — não contam na frequência): {payload.ignoredDates.map((d) => `${fmtDM(d.date)} ${d.reason}`).join(' · ')}
+        </div>
+      ) : null}
+
       <ReportSummary payload={payload} minPct={minPct} compact={compact} />
 
-      {kind === 'freq' ? <FreqBody payload={payload} compact={compact} minPct={minPct} /> : <NotasBody payload={payload} compact={compact} />}
+      {kind === 'anual' ? (
+        <AnnualBody payload={payload} compact={compact} minPct={minPct} />
+      ) : kind === 'freq' ? (
+        <FreqBody payload={payload} compact={compact} minPct={minPct} />
+      ) : (
+        <NotasBody payload={payload} compact={compact} />
+      )}
 
       <ReportFooter generatedAt={payload.generatedAt} />
     </div>
@@ -141,20 +157,45 @@ function SummaryGrid({ stats, compact }: { stats: { label: string; value: React.
 }
 
 function ReportSummary({ payload, minPct, compact }: { payload: ReportPayload; minPct: number; compact?: boolean }) {
-  if (payload.kind === 'freq') {
-    const rows = payload.freqRows ?? [];
+  if (payload.kind === 'anual') {
+    const rows = payload.annualRows ?? [];
     if (!rows.length) return null;
-    const presMed = Math.round((rows.reduce((a, r) => a + r.pct, 0) / rows.length) * 10) / 10;
-    const faltas = rows.reduce((a, r) => a + r.absent, 0);
-    const presencas = rows.reduce((a, r) => a + r.present, 0);
+    const finals = rows.map((r) => r.final).filter((x): x is number => x != null);
+    const pcts = rows.map((r) => r.pct).filter((x): x is number => x != null);
+    const media = finals.length ? finals.reduce((a, b) => a + b, 0) / finals.length : null;
+    const freq = pcts.length ? Math.round((pcts.reduce((a, b) => a + b, 0) / pcts.length) * 10) / 10 : null;
+    const count = (pred: (r: AnnualRow) => boolean) => rows.filter(pred).length;
     return (
       <SummaryGrid
         compact={compact}
         stats={[
           { label: 'Alunos', value: rows.length },
-          { label: 'Presença média', value: `${presMed}%`, color: presMed < minPct ? 'text-amber-600' : 'text-emerald-700', box: 'border-emerald-200 bg-emerald-50' },
-          { label: 'Total de presenças', value: presencas, color: 'text-emerald-700', box: 'border-emerald-200 bg-emerald-50' },
+          { label: 'Média da turma', value: fmtNumber(media, 1), color: media != null && media < 6 ? 'text-red-600' : undefined },
+          { label: 'Frequência média', value: freq != null ? `${fmtNumber(freq, 1)}%` : '—', color: freq != null && freq < minPct ? 'text-red-600' : 'text-emerald-700' },
+          { label: 'Aulas registradas', value: payload.annualMeta?.aulasTotal ?? 0 },
+          { label: 'Aprovados', value: count((r) => r.situacao === 'Aprovado'), color: 'text-emerald-700', box: 'border-emerald-200 bg-emerald-50' },
+          { label: 'Recuperação final', value: count((r) => r.situacao.startsWith('Recuperação')), color: 'text-red-600', box: 'border-red-200 bg-red-50' },
+          { label: `Freq. < ${minPct}%`, value: count((r) => r.pct != null && r.pct < minPct), color: 'text-amber-700', box: 'border-amber-200 bg-amber-50' },
+          { label: 'Sem média', value: count((r) => r.final == null) },
+        ]}
+      />
+    );
+  }
+  if (payload.kind === 'freq') {
+    const rows = payload.freqRows ?? [];
+    if (!rows.length) return null;
+    const comAula = rows.filter((r) => r.total > 0);
+    const presMed = comAula.length ? Math.round((comAula.reduce((a, r) => a + r.pct, 0) / comAula.length) * 10) / 10 : 0;
+    const faltas = rows.reduce((a, r) => a + r.absent, 0);
+    const abaixo = comAula.filter((r) => r.pct < minPct).length;
+    return (
+      <SummaryGrid
+        compact={compact}
+        stats={[
+          { label: 'Aulas registradas', value: payload.sessions ?? (payload.dates ?? []).length },
+          { label: 'Presença média', value: `${fmtNumber(presMed, 1)}%`, color: presMed < minPct ? 'text-amber-600' : 'text-emerald-700', box: 'border-emerald-200 bg-emerald-50' },
           { label: 'Total de faltas', value: faltas, color: 'text-red-600', box: 'border-red-200 bg-red-50' },
+          { label: `Abaixo de ${minPct}%`, value: abaixo, color: abaixo ? 'text-amber-700' : 'text-slate-900', box: 'border-amber-200 bg-amber-50' },
         ]}
       />
     );
@@ -196,7 +237,7 @@ function FreqBody({ payload, compact, minPct }: { payload: ReportPayload; compac
 
   // Mapa de chamada mensal (grade P/F por dia letivo) — igual ao modelo impresso.
   if (payload.layout === 'grid') {
-    if (!payload.gridDates?.length) return <p className="text-center text-slate-400">Sem dias letivos no período.</p>;
+    if (!payload.gridDates?.length) return <p className="text-center text-slate-400">Nenhuma chamada registrada no período.</p>;
     return <FreqGrid payload={payload} minPct={minPct} />;
   }
 
@@ -263,10 +304,10 @@ function FreqBody({ payload, compact, minPct }: { payload: ReportPayload; compac
 }
 
 /**
- * Mapa de chamada mensal: matriz aluno × dia letivo (P/F), um bloco por mês.
- * Só entram dias úteis (seg–sex, sem feriados) — escola não funciona fim de semana.
- * Todo aluno começa presente; vira falta só onde há falta registrada na chamada.
- * Resumo por mês: presenças, faltas, % de frequência e situação (Aprovado/Reprovado).
+ * Mapa de chamada mensal (padrão diário de classe): matriz aluno × AULA REGISTRADA.
+ * Cada coluna é um dia em que a chamada foi feita, em dia letivo. Dia sem chamada
+ * não aparece — e NUNCA vira presença. Célula "·" = aluno sem registro naquela aula
+ * (ex.: matriculado depois). % do mês = presenças ÷ aulas registradas do aluno.
  */
 function FreqGrid({ payload, minPct }: { payload: ReportPayload; minPct: number }) {
   const rows = payload.freqRows ?? [];
@@ -279,7 +320,7 @@ function FreqGrid({ payload, minPct }: { payload: ReportPayload; minPct: number 
       {months.map((m) => (
         <div key={m.key} className="break-inside-avoid overflow-x-auto rounded-xl border border-slate-200 bg-white print:border-slate-300">
           <div className="border-b border-slate-200 bg-slate-50 px-3 py-2 text-xs font-black uppercase tracking-wide text-slate-600">
-            {MONTHS[m.month - 1]} / {m.year} — {m.days.length} dias letivos
+            {MONTHS[m.month - 1]} / {m.year} — {m.days.length} aula(s) registrada(s)
           </div>
           <table className="w-full border-collapse text-center text-[11px] tabular-nums">
             <thead>
@@ -308,15 +349,16 @@ function FreqGrid({ payload, minPct }: { payload: ReportPayload; minPct: number 
             <tbody>
               {rows.map((r, i) => {
                 let faltas = 0;
+                let present = 0;
                 const cells = m.days.map((d) => {
-                  const absent = r.days?.[d] === false; // só falta registrada conta; resto = presente
-                  if (absent) faltas++;
-                  return { d, absent };
+                  const st = r.days?.[d]; // true = presente, false = falta, undefined = sem registro
+                  if (st === false) faltas++;
+                  if (st === true) present++;
+                  return { d, st };
                 });
-                const total = m.days.length;
-                const present = total - faltas;
-                const pct = total ? Math.round((present / total) * 1000) / 10 : 0;
-                const reprovado = pct < minPct;
+                const total = present + faltas;
+                const pct = total ? Math.round((present / total) * 1000) / 10 : null;
+                const reprovado = pct != null && pct < minPct;
                 return (
                   <tr key={r.name} className="border-t border-slate-100 bg-white even:bg-slate-50">
                     <td className="sticky left-0 z-10 whitespace-nowrap bg-inherit px-2 py-1 text-left font-bold text-slate-800 shadow-[2px_0_0_0_rgba(226,232,240,1)]">
@@ -325,22 +367,26 @@ function FreqGrid({ payload, minPct }: { payload: ReportPayload; minPct: number 
                         {r.name}
                       </span>
                     </td>
-                    {cells.map(({ d, absent }) => (
+                    {cells.map(({ d, st }) => (
                       <td
                         key={d}
                         className={cn(
                           'w-6 border-l border-slate-100 px-0 py-1 font-black',
-                          absent ? 'bg-red-50 text-red-600' : 'text-emerald-600',
+                          st === false ? 'bg-red-50 text-red-600' : st === true ? 'text-emerald-600' : 'text-slate-300',
                         )}
                         style={{ printColorAdjust: 'exact', WebkitPrintColorAdjust: 'exact' }}
                       >
-                        {absent ? 'F' : 'P'}
+                        {st === false ? 'F' : st === true ? 'P' : '·'}
                       </td>
                     ))}
                     {show.present ?? true ? <td className="border-l-2 border-slate-200 px-1 py-1 font-black text-emerald-700">{present}</td> : null}
                     {show.absent ?? true ? <td className="px-1 py-1 font-black text-red-600">{faltas}</td> : null}
-                    {show.pct ?? true ? <td className={cn('px-1 py-1 font-black', reprovado ? 'text-red-600' : 'text-emerald-700')}>{pct}%</td> : null}
-                    {show.situation ?? true ? <td className={cn('px-1 py-1 text-[10px] font-black uppercase', reprovado ? 'text-red-600' : 'text-emerald-700')}>{reprovado ? 'Reprovado' : 'Aprovado'}</td> : null}
+                    {show.pct ?? true ? <td className={cn('px-1 py-1 font-black', reprovado ? 'text-red-600' : 'text-emerald-700')}>{pct != null ? `${fmtNumber(pct, 1)}%` : '—'}</td> : null}
+                    {show.situation ?? true ? (
+                      <td className={cn('whitespace-nowrap px-1 py-1 text-[10px] font-black uppercase', reprovado ? 'text-red-600' : 'text-emerald-700')}>
+                        {pct == null ? '—' : reprovado ? 'Atenção' : 'Regular'}
+                      </td>
+                    ) : null}
                   </tr>
                 );
               })}
@@ -351,8 +397,9 @@ function FreqGrid({ payload, minPct }: { payload: ReportPayload; minPct: number 
       <div className="flex flex-wrap items-center gap-3 px-1 text-[11px] text-slate-400">
         <span><span className="font-black text-emerald-600">P</span> Presente</span>
         <span><span className="font-black text-red-600">F</span> Falta</span>
-        <span>Situação: frequência ≥ {minPct}% = Aprovado</span>
-        <span>Só dias letivos (seg–sex, sem feriados nacionais).</span>
+        <span><span className="font-black text-slate-400">·</span> Sem registro</span>
+        <span>Situação do mês: frequência ≥ {minPct}% = Regular; abaixo = Atenção.</span>
+        <span>Colunas = aulas com chamada registrada em dia letivo (fins de semana, feriados e recessos não contam).</span>
       </div>
     </div>
   );
@@ -450,5 +497,144 @@ function NotasBody({ payload, compact }: { payload: ReportPayload; compact: bool
         </tbody>
       </table>
     </div>
+  );
+}
+
+/**
+ * Fechamento anual (padrão ata/diário de fim de ano): por aluno, nota e faltas de
+ * cada trimestre, média anual, frequência anual e situação final na disciplina.
+ */
+function AnnualBody({ payload, compact, minPct }: { payload: ReportPayload; compact: boolean; minPct: number }) {
+  const rows = payload.annualRows ?? [];
+  const meta = payload.annualMeta;
+  const show = payload.show ?? {};
+  const showNotas = show.termNotes ?? true;
+  const showFreq = show.termFreq ?? true;
+  const showSit = show.situation ?? true;
+  if (rows.length === 0) return <p className="text-center text-slate-400">Nenhum aluno na turma.</p>;
+  const pad = compact ? 'px-1.5 py-1' : 'px-2 py-1.5';
+  const perTerm = (showNotas ? 1 : 0) + (showFreq ? 1 : 0);
+  const pending = rows.filter((r) => r.situacao !== 'Aprovado');
+
+  return (
+    <div className="space-y-5">
+      {meta ? (
+        <div className="break-inside-avoid rounded-xl border border-slate-200 bg-white p-4 text-sm print:border-slate-300">
+          <p className="mb-2 text-[11px] font-black uppercase tracking-wide text-slate-500">Registro das chamadas — {meta.year}</p>
+          <div className="grid gap-x-6 gap-y-1 sm:grid-cols-2 print:grid-cols-2">
+            <p><span className="text-slate-500">Início das chamadas (1ª aula registrada):</span> <b>{meta.firstDate ? fmtBR(meta.firstDate) : '—'}</b></p>
+            <p><span className="text-slate-500">Última aula registrada:</span> <b>{meta.lastDate ? fmtBR(meta.lastDate) : '—'}</b></p>
+            <p><span className="text-slate-500">Primeiro lançamento no sistema:</span> <b>{meta.firstLaunch ? fmtBR(meta.firstLaunch) : '—'}</b></p>
+            <p><span className="text-slate-500">Aulas registradas no ano:</span> <b>{meta.aulasTotal}</b></p>
+          </div>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {meta.aulasPorTri.map((n, i) => (
+              <span key={i} className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-700">
+                {i + 1}º tri ({meta.termRanges[i]}): {n} aula(s)
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white print:border-slate-300">
+        <table className="w-full border-collapse text-center text-xs tabular-nums">
+          <thead className="bg-slate-50 text-[10px] font-black uppercase tracking-wide text-slate-500">
+            <tr>
+              <th rowSpan={2} className={cn('sticky left-0 z-10 border-b-2 border-slate-200 bg-slate-50 text-left', pad)}>Aluno</th>
+              {perTerm
+                ? [1, 2, 3].map((t) => (
+                    <th key={t} colSpan={perTerm} className={cn('border-l border-slate-200', pad)}>{t}º trimestre</th>
+                  ))
+                : null}
+              <th colSpan={4 + (showSit ? 1 : 0)} className={cn('border-l-2 border-slate-300', pad)}>Resultado anual</th>
+            </tr>
+            <tr className="border-b-2 border-slate-200">
+              {perTerm
+                ? [1, 2, 3].map((t) => (
+                    <FragmentCells key={t} cls={pad} notas={showNotas} freq={showFreq} />
+                  ))
+                : null}
+              <th className={cn('border-l-2 border-slate-300', pad)}>Média</th>
+              <th className={pad}>Aulas</th>
+              <th className={pad}>Faltas</th>
+              <th className={pad}>Freq.</th>
+              {showSit ? <th className={pad}>Situação</th> : null}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r, i) => {
+              const lowFreq = r.pct != null && r.pct < minPct;
+              return (
+                <tr key={r.name} className="border-t border-slate-100 bg-white even:bg-slate-50">
+                  <td className={cn('sticky left-0 z-10 bg-inherit text-left text-[13px] font-bold text-slate-800', pad)}>
+                    <span className="inline-flex items-baseline gap-1.5">
+                      <span className="w-5 shrink-0 text-right text-slate-400">{i + 1}</span>
+                      <span className="break-words leading-snug">{r.name}</span>
+                    </span>
+                  </td>
+                  {perTerm
+                    ? [0, 1, 2].map((t) => (
+                        <TermCells key={t} cls={pad} nota={r.notas[t]} faltas={r.freq[t]?.aulas ? r.freq[t].faltas : null} notas={showNotas} freq={showFreq} />
+                      ))
+                    : null}
+                  <td className={cn('border-l-2 border-slate-300 text-sm font-black', pad, r.final != null && r.final < 6 ? 'text-red-600' : 'text-slate-900')}>
+                    {fmtNumber(r.final, 1)}
+                  </td>
+                  <td className={pad}>{r.aulas || '—'}</td>
+                  <td className={cn('font-bold text-red-600', pad)}>{r.aulas ? r.faltas : '—'}</td>
+                  <td className={cn('font-black', pad, lowFreq ? 'text-red-600' : 'text-emerald-700')}>{r.pct != null ? `${fmtNumber(r.pct, 1)}%` : '—'}</td>
+                  {showSit ? (
+                    <td className={cn('whitespace-nowrap text-[11px] font-black', pad, r.situacao === 'Aprovado' ? 'text-slate-900' : 'text-red-600')}>{r.situacao}</td>
+                  ) : null}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {pending.length ? (
+        <div className="break-inside-avoid rounded-xl border border-amber-200 bg-amber-50/60 p-4 print:bg-transparent">
+          <p className="mb-2 text-[11px] font-black uppercase tracking-wide text-amber-800">Para o conselho de classe — {pending.length} aluno(s)</p>
+          <ul className="space-y-1 text-sm">
+            {pending.map((r) => (
+              <li key={r.name} className="flex flex-wrap gap-x-2">
+                <b className="text-slate-800">{r.name}</b>
+                <span className="text-slate-600">
+                  {r.situacao} — média {fmtNumber(r.final, 1)} · frequência {r.pct != null ? `${fmtNumber(r.pct, 1)}%` : '—'} ({r.faltas} falta(s) em {r.aulas} aula(s))
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      <p className="px-1 text-[11px] leading-relaxed text-slate-500">
+        Critérios: média anual = média dos trimestres; aprovação com média ≥ 6,0 e frequência ≥ {minPct}% (LDB 9.394/96, art. 24, VI
+        {minPct !== FREQ_MINIMA ? `; mínimo legal ${FREQ_MINIMA}%` : ''}). Frequência = presenças ÷ aulas com chamada registrada em dias
+        letivos; sábados, domingos, feriados e recessos do calendário escolar não entram na conta.
+      </p>
+    </div>
+  );
+}
+
+function FragmentCells({ cls, notas, freq }: { cls: string; notas: boolean; freq: boolean }) {
+  return (
+    <>
+      {notas ? <th className={cn('border-l border-slate-200', cls)}>Nota</th> : null}
+      {freq ? <th className={cn(!notas && 'border-l border-slate-200', cls)}>Faltas</th> : null}
+    </>
+  );
+}
+
+function TermCells({ cls, nota, faltas, notas, freq }: { cls: string; nota: number | null; faltas: number | null; notas: boolean; freq: boolean }) {
+  return (
+    <>
+      {notas ? (
+        <td className={cn('border-l border-slate-200 font-bold', cls, nota != null && nota < 6 ? 'text-red-600' : 'text-slate-900')}>{fmtNumber(nota, 1)}</td>
+      ) : null}
+      {freq ? <td className={cn(!notas && 'border-l border-slate-200', 'text-slate-600', cls)}>{faltas ?? '—'}</td> : null}
+    </>
   );
 }

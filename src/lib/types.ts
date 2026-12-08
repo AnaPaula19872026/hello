@@ -387,8 +387,42 @@ export interface ReportNotasRow {
   // Para relatório trimestral detalhado: notas por atividade (chave estável da atividade -> valor)
   activityScores?: Record<string, number | null>;
 }
+/** Dia em que houve chamada registrada mas que NÃO é letivo (fim de semana, feriado, recesso). */
+export interface IgnoredSessionDay {
+  date: string;
+  reason: string;
+  id?: string; // id da chamada (para enviar à lixeira)
+}
+
+/** Frequência de um aluno num trimestre (só aulas registradas em dias letivos). */
+export interface AnnualTermFreq {
+  aulas: number;
+  faltas: number;
+  pct: number | null;
+}
+/** Linha do Fechamento anual: notas + frequência por trimestre + situação final. */
+export interface AnnualRow {
+  name: string;
+  notas: (number | null)[]; // média de cada trimestre (3)
+  final: number | null; // média anual
+  freq: AnnualTermFreq[]; // por trimestre (3)
+  aulas: number;
+  faltas: number;
+  pct: number | null; // frequência anual
+  situacao: string;
+}
+export interface AnnualMeta {
+  year: number;
+  firstDate: string | null; // primeira aula com chamada registrada (data da aula)
+  firstLaunch: string | null; // primeiro lançamento feito no sistema (created_at)
+  lastDate: string | null; // última aula com chamada
+  aulasPorTri: number[]; // aulas registradas em cada trimestre
+  aulasTotal: number;
+  termRanges: string[]; // rótulo dos meses de cada trimestre
+}
+
 export interface ReportPayload {
-  kind: 'freq' | 'notas';
+  kind: 'freq' | 'notas' | 'anual';
   school: ReportSchool | null;
   className: string;
   title: string;
@@ -398,7 +432,11 @@ export interface ReportPayload {
   sessions?: number;
   freqRows?: ReportFreqRow[];
   dates?: string[]; // todas as datas de aula no período (colunas do mapa de frequência)
-  gridDates?: string[]; // TODOS os dias letivos (seg–sex, sem feriados) do período — colunas do mapa de chamada
+  gridDates?: string[]; // colunas do mapa de chamada = aulas com chamada registrada em dia letivo
+  startDate?: string | null; // início das chamadas da turma (primeira aula registrada)
+  ignoredDates?: IgnoredSessionDay[]; // chamadas em dia não letivo — desconsideradas na conta
+  annualRows?: AnnualRow[];
+  annualMeta?: AnnualMeta;
   layout?: 'list' | 'grid'; // frequência: 'list' = chips por aluno; 'grid' = mapa de chamada mensal (P/F)
   examDates?: string[]; // dias em Modo prova (semana de provas) — relatório de frequência
   subject?: string;
@@ -573,6 +611,30 @@ export const TERM_MONTHS: Record<number, [number, number]> = { 1: [1, 4], 2: [5,
 // Ano letivo completo: fev (1) a nov (10).
 export const SCHOOL_YEAR_MONTHS: [number, number] = [1, 10];
 export const MEDIA_APROVACAO = 6;
+/** Frequência mínima legal (LDB 9.394/96, art. 24, VI). */
+export const FREQ_MINIMA = 75;
+
+/** Trimestre (1–3) a que pertence uma data ISO, pela faixa de meses de TERM_MONTHS. */
+export function termOfDate(iso: string): 1 | 2 | 3 {
+  const m = Number(iso.slice(5, 7)) - 1;
+  if (m <= TERM_MONTHS[1][1]) return 1;
+  if (m <= TERM_MONTHS[2][1]) return 2;
+  return 3;
+}
+
+/**
+ * Situação final do aluno na disciplina (fechamento do ano):
+ *  - média anual ≥ 6,0 e frequência ≥ mínimo → Aprovado
+ *  - média < 6,0 → Recuperação final (frequência baixa vira observação)
+ *  - média ≥ 6,0 mas frequência abaixo do mínimo → Frequência insuficiente
+ */
+export function situacaoFinal(final: number | null, pct: number | null, minPct = FREQ_MINIMA): string {
+  const lowFreq = pct != null && pct < minPct;
+  if (final == null) return lowFreq ? 'Sem média · freq. baixa' : 'Sem média';
+  if (final < MEDIA_APROVACAO) return lowFreq ? 'Recuperação · freq. baixa' : 'Recuperação final';
+  if (lowFreq) return 'Frequência insuficiente';
+  return 'Aprovado';
+}
 export const MEDIA_DIVISOR = 3; // média = soma das notas / 3
 
 /**

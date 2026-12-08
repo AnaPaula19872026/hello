@@ -3,6 +3,7 @@ import { calcMedia, normalizeScores, withRecoveryActivity, type GradeActivity } 
 import { getActiveOrgId } from './org';
 import { assertUploadFile } from './fileSecurity';
 import { safeFileName, uploadToBucket } from './storage';
+import { nonSchoolReason } from './schooldays';
 import type {
   AccessRequest,
   AppRole,
@@ -16,6 +17,7 @@ import type {
   CalendarUploadSlot,
   EventAttachment,
   EventAudience,
+  IgnoredSessionDay,
   LessonPlan,
   JoinOrg,
   Membership,
@@ -39,6 +41,39 @@ import type {
 function unwrap<T>(res: { data: T | null; error: { message: string } | null }): T {
   if (res.error) throw new Error(res.error.message);
   return res.data as T;
+}
+
+/**
+ * Busca TODAS as linhas, página por página. O Supabase devolve no máximo 1000
+ * linhas por consulta — sem isto, relatórios longos (ano letivo) saíam cortados.
+ * `build(from, to)` deve devolver a consulta já com `.order(...)` e `.range(from, to)`.
+ */
+async function fetchAllRows<T>(
+  build: (from: number, to: number) => PromiseLike<{ data: unknown; error: { message: string } | null }>,
+  page = 1000,
+): Promise<T[]> {
+  const out: T[] = [];
+  for (let from = 0; ; from += page) {
+    const res = await build(from, from + page - 1);
+    if (res.error) throw new Error(res.error.message);
+    const rows = (res.data as T[] | null) ?? [];
+    out.push(...rows);
+    if (rows.length < page) return out;
+  }
+}
+
+/** Registros de presença de várias chamadas (em lotes de ids + paginação). */
+async function recordsForSessions<T>(ids: string[], cols: string): Promise<T[]> {
+  const out: T[] = [];
+  for (let i = 0; i < ids.length; i += 150) {
+    const chunk = ids.slice(i, i + 150);
+    out.push(
+      ...(await fetchAllRows<T>((a, b) =>
+        scoped(supabase.from('attendance_records').select(cols)).in('session_id', chunk).order('id').range(a, b),
+      )),
+    );
+  }
+  return out;
 }
 
 /**
@@ -650,10 +685,47 @@ export interface AttendanceReportRow {
   days?: Record<string, boolean>; // por dia: true=presente, false=falta
 }
 export interface AttendanceReport {
-  sessions: number;
+  sessions: number; // aulas com chamada registrada em dia letivo
   rows: AttendanceReportRow[];
   examDates?: string[]; // dias feitos em Modo prova (semana de provas)
-  dates?: string[]; // todas as datas de aula no período (colunas do mapa)
+  dates?: string[]; // datas das aulas registradas (dias letivos) — colunas do mapa
+  ignored?: IgnoredSessionDay[]; // chamadas em fim de semana/feriado/recesso: desconsideradas
+}
+
+/** Linha do tempo das chamadas: quando começou de fato, por turma e no geral. */
+export interface AttendanceStart {
+  firstDate: string | null; // aula mais antiga com chamada (data da aula)
+  firstLaunch: string | null; // primeiro lançamento feito no sistema (created_at, ISO)
+  lastDate: string | null;
+  count: number; // chamadas registradas (inclui eventuais dias não letivos)
+}
+export interface AttendanceTimeline {
+  overall: AttendanceStart;
+  byClass: Record<string, AttendanceStart>;
+}
+const emptyStart = (): AttendanceStart => ({ firstDate: null, firstLaunch: null, lastDate: null, count: 0 });
+
+export async function attendanceTimeline(): Promise<AttendanceTimeline> {
+  const sessions = await fetchAllRows<{ class_id: string; session_date: string; created_at: string | null }>((a, b) =>
+    scoped(supabase.from('attendance_sessions').select('class_id, session_date, created_at'))
+      .is('deleted_at', null)
+      .order('session_date', { ascending: true })
+      .order('id')
+      .range(a, b),
+  );
+  const overall = emptyStart();
+  const byClass: Record<string, AttendanceStart> = {};
+  const add = (t: AttendanceStart, s: (typeof sessions)[number]) => {
+    t.count++;
+    if (!t.firstDate || s.session_date < t.firstDate) t.firstDate = s.session_date;
+    if (!t.lastDate || s.session_date > t.lastDate) t.lastDate = s.session_date;
+    if (s.created_at && (!t.firstLaunch || s.created_at < t.firstLaunch)) t.firstLaunch = s.created_at;
+  };
+  for (const s of sessions) {
+    add(overall, s);
+    add((byClass[s.class_id] ??= emptyStart()), s);
+  }
+  return { overall, byClass };
 }
 
 export interface AttendanceAlert {
@@ -668,15 +740,24 @@ export interface AttendanceAlert {
  * Alunos com frequência abaixo do mínimo (padrão 75%) no ano, considerando todas
  * as turmas da organização ativa. Ignora quem tem poucas chamadas (ruído).
  */
-export async function listAttendanceAlerts(minPct = 75, year = new Date().getFullYear(), minSessions = 4): Promise<AttendanceAlert[]> {
-  const sessions = unwrap<{ id: string; session_date: string }[]>(
-    await scoped(supabase.from('attendance_sessions').select('id, session_date')).is('deleted_at', null),
-  ).filter((s) => s.session_date.startsWith(String(year)));
+export async function listAttendanceAlerts(
+  minPct = 75,
+  year = new Date().getFullYear(),
+  minSessions = 4,
+  nonSchool?: ReadonlyMap<string, string>,
+): Promise<AttendanceAlert[]> {
+  const sessions = (
+    await fetchAllRows<{ id: string; session_date: string }>((a, b) =>
+      scoped(supabase.from('attendance_sessions').select('id, session_date'))
+        .is('deleted_at', null)
+        .gte('session_date', `${year}-01-01`)
+        .lte('session_date', `${year}-12-31`)
+        .order('id')
+        .range(a, b),
+    )
+  ).filter((s) => !nonSchoolReason(s.session_date, nonSchool)); // só dias letivos
   if (!sessions.length) return [];
-  const ids = sessions.map((s) => s.id);
-  const records = unwrap<{ student_id: string; status: string }[]>(
-    await supabase.from('attendance_records').select('student_id, status').in('session_id', ids),
-  );
+  const records = await recordsForSessions<{ student_id: string; status: string }>(sessions.map((s) => s.id), 'student_id, status');
   const students = await listStudents();
   const byId = new Map(students.map((s) => [s.id, s]));
   const agg = new Map<string, { present: number; total: number }>();
@@ -698,28 +779,50 @@ export async function listAttendanceAlerts(minPct = 75, year = new Date().getFul
   return out.sort((x, y) => x.pct - y.pct);
 }
 
-export async function reportAttendance(classId: string, from: string, to: string): Promise<AttendanceReport> {
-  const sessions = unwrap<{ id: string; session_date: string; exam_mode?: boolean }[]>(
-    await scoped(supabase.from('attendance_sessions').select('id, session_date, exam_mode'))
+/**
+ * Frequência da turma no período. Regras (padrão de diário de classe):
+ *  - Só contam as AULAS COM CHAMADA REGISTRADA. Dia sem chamada não é presença nem falta.
+ *  - Chamadas em sábado, domingo, feriado ou recesso são desconsideradas e listadas em `ignored`.
+ */
+export async function reportAttendance(
+  classId: string,
+  from: string,
+  to: string,
+  nonSchool?: ReadonlyMap<string, string>,
+): Promise<AttendanceReport> {
+  const all = await fetchAllRows<{ id: string; session_date: string; exam_mode?: boolean }>((a, b) =>
+    scoped(supabase.from('attendance_sessions').select('id, session_date, exam_mode'))
       .eq('class_id', classId)
       .is('deleted_at', null)
       .gte('session_date', from)
-      .lte('session_date', to),
+      .lte('session_date', to)
+      .order('session_date')
+      .range(a, b),
   );
+  const ignored: IgnoredSessionDay[] = [];
+  const sessions = all.filter((s) => {
+    const reason = nonSchoolReason(s.session_date, nonSchool);
+    if (reason) ignored.push({ date: s.session_date, reason, id: s.id });
+    return !reason;
+  });
   const examDates = [...new Set(sessions.filter((s) => s.exam_mode).map((s) => s.session_date))].sort();
-  const ids = sessions.map((s) => s.id);
-  const records = ids.length
-    ? unwrap<{ student_id: string; status: string; session_id: string }[]>(
-        await scoped(supabase.from('attendance_records').select('student_id, status, session_id')).in('session_id', ids),
-      )
-    : [];
+  const records = await recordsForSessions<{ student_id: string; status: string; session_id: string }>(
+    sessions.map((s) => s.id),
+    'student_id, status, session_id',
+  );
   const dateById = new Map(sessions.map((s) => [s.id, s.session_date]));
   const students = await listStudentsByClass(classId);
-  // Todas as datas de aula no período (colunas do mapa de frequência).
   const dates = [...new Set(sessions.map((s) => s.session_date))].sort();
 
+  const byStudent = new Map<string, typeof records>();
+  for (const r of records) {
+    const arr = byStudent.get(r.student_id) ?? [];
+    arr.push(r);
+    byStudent.set(r.student_id, arr);
+  }
+
   const rows: AttendanceReportRow[] = students.map((s) => {
-    const mine = records.filter((r) => r.student_id === s.id);
+    const mine = byStudent.get(s.id) ?? [];
     const present = mine.filter((r) => r.status === 'present' || r.status === 'late').length;
     const absentRecs = mine.filter((r) => r.status !== 'present' && r.status !== 'late');
     const total = mine.length;
@@ -737,7 +840,7 @@ export async function reportAttendance(classId: string, from: string, to: string
     return { student_id: s.id, name: s.full_name, present, absent: absentRecs.length, total, pct, absentDates, days };
   });
 
-  return { sessions: sessions.length, rows, examDates, dates };
+  return { sessions: dates.length, rows, examDates, dates, ignored };
 }
 
 /** Envia a chamada para a lixeira (soft-delete) — recuperável. */
@@ -1777,6 +1880,12 @@ const mapSummary = (r: CalRow): CalendarSummary => ({
 export async function listCalendars(): Promise<CalendarSummary[]> {
   const rows = unwrap<CalRow[]>(await scoped(supabase.from('calendars').select(SUMMARY_COLS)).order('created_at', { ascending: true }));
   return rows.map(mapSummary);
+}
+
+/** Conteúdo (eventos/categorias) de todos os calendários da organização — p/ dias não letivos. */
+export async function listCalendarsData(): Promise<CalendarBuilderData[]> {
+  const rows = unwrap<{ data: CalendarBuilderData | null }[]>(await scoped(supabase.from('calendars').select('data')));
+  return rows.map((r) => r.data).filter((d): d is CalendarBuilderData => !!d);
 }
 
 export async function loadCalendar(id: string): Promise<CalendarFull | null> {

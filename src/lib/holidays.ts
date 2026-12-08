@@ -39,6 +39,7 @@ function fallbackNationalHolidays(year: number): CalendarHoliday[] {
     [`${year}-10-12`, 'Nossa Senhora Aparecida'],
     [`${year}-11-02`, 'Finados'],
     [`${year}-11-15`, 'Proclamação da República'],
+    ...(year >= 2024 ? [[`${year}-11-20`, 'Dia Nacional de Zumbi e da Consciência Negra']] : []),
     [`${year}-12-25`, 'Natal'],
   ];
   const movable = [
