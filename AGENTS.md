@@ -55,8 +55,8 @@ Projeto Supabase: ref `rogvgrnkjvxdulkcunuo`.
 
 ## Frequência (regras — não regredir)
 - **Só conta aula com chamada registrada.** Dia sem chamada NÃO é presença nem falta. O Mapa de chamada tem uma coluna por aula registrada (nunca "todos os dias úteis").
-- **Dia não letivo** = sábado, domingo, feriado nacional (BrasilAPI), feriado cadastrado pela escola (`calendar_holidays`) ou evento "Feriado/Recesso/Férias" dos Calendários (inclui o intervalo "Início do Recesso" → "Retorno do Recesso"). Ver `lib/schoolCalendar.ts`.
-- Chamadas em dia não letivo são **desconsideradas** nos relatórios e listadas (podem ir para a lixeira). A tela de Chamadas não deixa salvar nesses dias.
+- **Só sábado e domingo são descontados.** Chamada feita de segunda a sexta SEMPRE conta, mesmo em feriado/recesso (decisão da escola — houve reclamação quando feriados/recessos eram descontados). Não reintroduzir desconto por calendário sem pedido explícito.
+- Chamadas em sábado/domingo são **desconsideradas** nos relatórios e listadas (podem ir para a lixeira). A tela de Chamadas não deixa salvar no fim de semana.
 - Início real das chamadas: `attendanceTimeline()` (1ª aula registrada + 1º lançamento por `created_at`).
 - Consultas longas usam `fetchAllRows` (o Supabase corta em 1000 linhas).
 - Relatório **Fechamento anual**: notas dos 3 trimestres + faltas por trimestre + média anual + frequência + situação (média ≥ 6 e freq. ≥ 75%, LDB art. 24 VI).

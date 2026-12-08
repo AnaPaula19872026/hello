@@ -3,8 +3,8 @@
  *
  * Escola não funciona sábado nem domingo — só conta segunda a sexta. Feriados
  * nacionais (recebidos como conjunto de datas "YYYY-MM-DD") também saem da conta.
- * Feriados estaduais/municipais e recessos vêm do calendário da escola
- * (ver lib/schoolCalendar.ts → loadNonSchoolDays).
+ * Nos relatórios de frequência só sábado/domingo são descontados (decisão da
+ * escola): chamada feita em dia de semana sempre conta, mesmo em feriado.
  */
 
 const pad = (n: number) => String(n).padStart(2, '0');

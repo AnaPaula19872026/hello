@@ -9,7 +9,6 @@ import { Button, Card, Loading, Modal, PageHeader, SectionTitle, StatCard } from
 import { successToast } from '../components/Feedback';
 import { cn } from '../lib/cn';
 import { can } from '../lib/permissions';
-import { useNonSchoolDays } from '../lib/schoolCalendar';
 import { nonSchoolReason } from '../lib/schooldays';
 import {
   attendanceTimeline,
@@ -45,11 +44,10 @@ export function DashboardPage() {
   const { data: notices = [] } = useQuery({ queryKey: ['notices-received', uid], queryFn: () => listReceivedNotices(uid!), enabled: !!uid });
   const showAlerts = can(role, 'chamadas') || can(role, 'relatorios');
   const year = new Date().getFullYear();
-  const nonSchoolQ = useNonSchoolDays([year, year - 1], showAlerts);
   const { data: alerts = [] } = useQuery({
-    queryKey: ['attendance-alerts', year, nonSchoolQ.data?.size ?? -1],
-    queryFn: () => listAttendanceAlerts(75, year, 4, nonSchoolQ.data),
-    enabled: showAlerts && !nonSchoolQ.isLoading,
+    queryKey: ['attendance-alerts', year],
+    queryFn: () => listAttendanceAlerts(75, year, 4),
+    enabled: showAlerts,
   });
   const { data: timeline } = useQuery({ queryKey: ['attendance-timeline'], queryFn: attendanceTimeline, enabled: showAlerts });
   const fmtBR = (iso: string) => iso.slice(0, 10).split('-').reverse().join('/');
@@ -283,7 +281,7 @@ export function DashboardPage() {
                 {isOpen ? (
                   <div className="divide-y divide-border border-t border-border">
                     {sessions.map((s) => {
-                      const off = nonSchoolReason(s.session_date, nonSchoolQ.data);
+                      const off = nonSchoolReason(s.session_date);
                       return (
                       <div key={s.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
                         <p className="min-w-0 flex-1 text-sm font-bold text-foreground">

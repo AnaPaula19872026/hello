@@ -100,7 +100,7 @@ export function ReportView({ payload, compact = false }: { payload: ReportPayloa
 
       {payload.ignoredDates?.length ? (
         <div className="mb-4 rounded-xl border border-slate-300 bg-slate-50 p-3 text-xs font-bold text-slate-600 print:bg-transparent">
-          Desconsideradas (dia não letivo — não contam na frequência): {payload.ignoredDates.map((d) => `${fmtDM(d.date)} ${d.reason}`).join(' · ')}
+          Desconsideradas (fim de semana — não contam na frequência): {payload.ignoredDates.map((d) => `${fmtDM(d.date)} ${d.reason}`).join(' · ')}
         </div>
       ) : null}
 
@@ -399,7 +399,7 @@ function FreqGrid({ payload, minPct }: { payload: ReportPayload; minPct: number 
         <span><span className="font-black text-red-600">F</span> Falta</span>
         <span><span className="font-black text-slate-400">·</span> Sem registro</span>
         <span>Situação do mês: frequência ≥ {minPct}% = Regular; abaixo = Atenção.</span>
-        <span>Colunas = aulas com chamada registrada em dia letivo (fins de semana, feriados e recessos não contam).</span>
+        <span>Colunas = aulas com chamada registrada em dia letivo (sábados e domingos não contam).</span>
       </div>
     </div>
   );
@@ -613,7 +613,7 @@ function AnnualBody({ payload, compact, minPct }: { payload: ReportPayload; comp
       <p className="px-1 text-[11px] leading-relaxed text-slate-500">
         Critérios: média anual = média dos trimestres; aprovação com média ≥ 6,0 e frequência ≥ {minPct}% (LDB 9.394/96, art. 24, VI
         {minPct !== FREQ_MINIMA ? `; mínimo legal ${FREQ_MINIMA}%` : ''}). Frequência = presenças ÷ aulas com chamada registrada em dias
-        letivos; sábados, domingos, feriados e recessos do calendário escolar não entram na conta.
+        de segunda a sexta; chamadas em sábado ou domingo não entram na conta.
       </p>
     </div>
   );

@@ -387,7 +387,7 @@ export interface ReportNotasRow {
   // Para relatório trimestral detalhado: notas por atividade (chave estável da atividade -> valor)
   activityScores?: Record<string, number | null>;
 }
-/** Dia em que houve chamada registrada mas que NÃO é letivo (fim de semana, feriado, recesso). */
+/** Dia em que houve chamada registrada mas que NÃO é letivo (sábado ou domingo). */
 export interface IgnoredSessionDay {
   date: string;
   reason: string;

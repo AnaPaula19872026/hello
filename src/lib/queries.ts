@@ -689,7 +689,7 @@ export interface AttendanceReport {
   rows: AttendanceReportRow[];
   examDates?: string[]; // dias feitos em Modo prova (semana de provas)
   dates?: string[]; // datas das aulas registradas (dias letivos) — colunas do mapa
-  ignored?: IgnoredSessionDay[]; // chamadas em fim de semana/feriado/recesso: desconsideradas
+  ignored?: IgnoredSessionDay[]; // chamadas em sábado/domingo: desconsideradas
 }
 
 /** Linha do tempo das chamadas: quando começou de fato, por turma e no geral. */
@@ -782,7 +782,8 @@ export async function listAttendanceAlerts(
 /**
  * Frequência da turma no período. Regras (padrão de diário de classe):
  *  - Só contam as AULAS COM CHAMADA REGISTRADA. Dia sem chamada não é presença nem falta.
- *  - Chamadas em sábado, domingo, feriado ou recesso são desconsideradas e listadas em `ignored`.
+ *  - Chamadas em sábado ou domingo são desconsideradas e listadas em `ignored`.
+ *    Feriados/recessos NÃO são descontados: chamada feita em dia de semana sempre conta.
  */
 export async function reportAttendance(
   classId: string,
@@ -1880,12 +1881,6 @@ const mapSummary = (r: CalRow): CalendarSummary => ({
 export async function listCalendars(): Promise<CalendarSummary[]> {
   const rows = unwrap<CalRow[]>(await scoped(supabase.from('calendars').select(SUMMARY_COLS)).order('created_at', { ascending: true }));
   return rows.map(mapSummary);
-}
-
-/** Conteúdo (eventos/categorias) de todos os calendários da organização — p/ dias não letivos. */
-export async function listCalendarsData(): Promise<CalendarBuilderData[]> {
-  const rows = unwrap<{ data: CalendarBuilderData | null }[]>(await scoped(supabase.from('calendars').select('data')));
-  return rows.map((r) => r.data).filter((d): d is CalendarBuilderData => !!d);
 }
 
 export async function loadCalendar(id: string): Promise<CalendarFull | null> {

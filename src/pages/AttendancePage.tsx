@@ -7,7 +7,6 @@ import { Card, EmptyState, PageHeader, SearchInput, Segmented, Select, Loading} 
 import { successToast } from '../components/Feedback';
 import { cn } from '../lib/cn';
 import { attendanceTimeline, getRecords, getSession, listClasses, listStudentsByClass, saveAttendance } from '../lib/queries';
-import { useNonSchoolDays } from '../lib/schoolCalendar';
 import { nonSchoolReason } from '../lib/schooldays';
 import { useOnlineStatus } from '../lib/useOnlineStatus';
 import { usePersistentState } from '../lib/usePersistentState';
@@ -15,10 +14,9 @@ import type { AttendanceStatus, ClassRoom } from '../lib/types';
 
 const fmtBR = (iso: string) => iso.slice(0, 10).split('-').reverse().join('/');
 
-/** Motivo de a data não ter aula (sáb/dom/feriado/recesso) — ou null se for dia letivo. */
+/** "Sábado"/"Domingo" se a data cair no fim de semana — ou null em dia de semana. */
 function useNonSchool(date: string) {
-  const { data } = useNonSchoolDays([Number(date.slice(0, 4))]);
-  return nonSchoolReason(date, data);
+  return nonSchoolReason(date);
 }
 
 /** Aviso de dia não letivo: não há aula, então não há chamada. */

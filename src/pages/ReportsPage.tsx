@@ -9,7 +9,6 @@ import { Button, Card, EmptyState, Field, Input, Modal, PageHeader, Segmented, S
 import { cn } from '../lib/cn';
 import { successToast } from '../components/Feedback';
 import { downloadXlsx } from '../lib/importSheet';
-import { useNonSchoolDays } from '../lib/schoolCalendar';
 import { groupByMonth, weekdayLetter } from '../lib/schooldays';
 import { attendanceTimeline, deleteAttendanceSession, listClasses, listSchools, listStudentsByClass, reportAttendance, reportTerms, reportTermDetails } from '../lib/queries';
 import {
@@ -89,30 +88,23 @@ export function ReportsPage() {
   const className = klass?.name ?? '';
   const school = schools.find((s) => s.id === klass?.school_id);
 
-  // Dias não letivos (feriados nacionais + calendário da escola: feriados locais e recessos).
-  const fromYear = Number(from.slice(0, 4));
-  const toYear = Number(to.slice(0, 4));
-  const nsYears = tipo === 'freq' ? Array.from({ length: Math.max(1, toYear - fromYear + 1) }, (_, i) => fromYear + i) : [year];
-  const nonSchoolQ = useNonSchoolDays(nsYears, !!classId && tipo !== 'notas');
-  const nsReady = !nonSchoolQ.isLoading;
-  const nsSig = nonSchoolQ.data?.size ?? -1;
 
   // Início real das chamadas da turma (1ª aula registrada / 1º lançamento).
   const timelineQ = useQuery({ queryKey: ['attendance-timeline', 'reports'], queryFn: attendanceTimeline, enabled: !!classId });
   const classStart = classId ? timelineQ.data?.byClass[classId] : undefined;
 
   const freq = useQuery({
-    queryKey: ['rep-freq', classId, from, to, nsSig],
-    queryFn: () => reportAttendance(classId, from, to, nonSchoolQ.data),
-    enabled: tipo === 'freq' && !!classId && nsReady,
+    queryKey: ['rep-freq', classId, from, to],
+    queryFn: () => reportAttendance(classId, from, to),
+    enabled: tipo === 'freq' && !!classId,
   });
 
   // Fechamento anual: frequência do ano inteiro (até hoje) + notas dos 3 trimestres.
   const yearEnd = `${year}-12-31` < iso(today) ? `${year}-12-31` : iso(today);
   const annualFreq = useQuery({
-    queryKey: ['rep-anual-freq', classId, year, yearEnd, nsSig],
-    queryFn: () => reportAttendance(classId, `${year}-01-01`, yearEnd, nonSchoolQ.data),
-    enabled: tipo === 'anual' && !!classId && nsReady,
+    queryKey: ['rep-anual-freq', classId, year, yearEnd],
+    queryFn: () => reportAttendance(classId, `${year}-01-01`, yearEnd),
+    enabled: tipo === 'anual' && !!classId,
   });
   const annualNotas = useQuery({
     queryKey: ['rep-notas', classId, year],
@@ -486,9 +478,9 @@ export function ReportsPage() {
   const years = [today.getFullYear() - 1, today.getFullYear(), today.getFullYear() + 1];
   const loading =
     tipo === 'freq'
-      ? freq.isLoading || nonSchoolQ.isLoading
+      ? freq.isLoading
       : tipo === 'anual'
-        ? annualFreq.isLoading || annualNotas.isLoading || nonSchoolQ.isLoading
+        ? annualFreq.isLoading || annualNotas.isLoading
         : notas.isLoading;
 
   return (
@@ -723,10 +715,10 @@ export function ReportsPage() {
       {classId && ignored.length ? (
         <div className="no-print mb-5 rounded-2xl border border-slate-300 bg-slate-50 p-4">
           <p className="mb-1 flex items-center gap-2 text-sm font-black text-slate-800">
-            <CalendarOff size={16} /> {ignored.length} chamada(s) em dia não letivo — desconsideradas
+            <CalendarOff size={16} /> {ignored.length} chamada(s) em fim de semana — desconsideradas
           </p>
           <p className="mb-3 text-xs font-semibold text-slate-500">
-            Sábado, domingo, feriado ou recesso não têm aula. Essas chamadas não entram na frequência. Se foram lançadas por engano, envie para a lixeira.
+            Sábado e domingo não têm aula. Essas chamadas não entram na frequência. Se foram lançadas por engano, envie para a lixeira.
           </p>
           <div className="flex flex-wrap gap-2">
             {ignored.map((d) => (
